@@ -141,4 +141,799 @@
       #qr-modal, #qr-modal * { visibility: visible; }
       #qr-modal { position: fixed; inset: 0; background: #ffffff; display: flex !important; align-items: center; justify-content: center; }
       .qr-window { box-shadow: none; border: 2px solid #000000; width: 100%; max-width: 300px; }
-      .no-print { display: none !
+      .no-print { display: none !important; }
+    }
+  </style>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/environments/RoomEnvironment.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body>
+  <div id="loading-overlay">
+    <div class="spinner" id="loading-spinner"></div>
+    <div id="loading-txt">A carregar modelo...</div>
+  </div>
+
+  <div class="top-header">
+    <div class="brand-box">
+      <div class="brand-badge">ACM</div>
+      <div class="brand-info">
+        <span class="brand-title">Inspetor de Montagem 3D</span>
+        <span class="brand-sub" id="model-label">Nenhum modelo</span>
+      </div>
+    </div>
+
+    <div class="nav-actions">
+      <select class="select-filter" id="filter-type" onchange="filterPieces()">
+        <option value="all">Todas as Peças</option>
+        <option value="testeira">Testeiras</option>
+        <option value="forro">Forros</option>
+      </select>
+
+      <button class="btn-tool" onclick="toggleDrawer()">
+        ☰ <span id="btn-count-label">Peças (0)</span>
+      </button>
+
+      <button class="btn-tool" onclick="resetCamera()">⛶ Enquadrar</button>
+
+      <div class="zoom-group">
+        <button class="zoom-btn" onclick="zoomIn()">+</button>
+        <button class="zoom-btn" onclick="zoomOut()">−</button>
+      </div>
+
+      <button class="btn-tool btn-dark" onclick="document.getElementById('file-input').click()">
+        📁 Abrir Arquivo
+      </button>
+      <input type="file" id="file-input" accept=".glb,.gltf" style="display:none" onchange="loadLocalFile(event)">
+    </div>
+  </div>
+
+  <div id="canvas-container"></div>
+
+  <div id="drawer-pieces">
+    <div class="drawer-header">
+      <span class="drawer-title">Lista de Peças</span>
+      <button class="btn-close" onclick="toggleDrawer()">×</button>
+    </div>
+    <div class="search-box">
+      <input type="text" class="search-input" id="search-pieces" placeholder="Buscar peça..." oninput="renderPieceList()">
+    </div>
+    <div class="pieces-list" id="pieces-container"></div>
+  </div>
+
+  <div id="info-card">
+    <div class="card-top">
+      <div class="badge-num" id="card-badge">#--</div>
+      <div class="card-titles">
+        <div class="piece-name" id="card-title">Nome da Peça</div>
+        <div class="piece-sub" id="card-material">ACM 3mm / 4mm</div>
+      </div>
+      <button class="btn-close" onclick="clearSelection()">×</button>
+    </div>
+
+    <div class="grid-data">
+      <div class="data-card">
+        <div class="data-lbl" id="card-dims-lbl">Dimensões Reais</div>
+        <div class="data-val" id="card-dims">-- x -- x -- mm</div>
+        <div class="data-sub" id="card-bend-info"></div>
+      </div>
+    </div>
+
+    <div class="card-actions">
+      <button class="btn-action-focus" onclick="focusCurrentPiece()">⌖ Aproximar Peça</button>
+      <button class="btn-action-gray" onclick="openQrModal()">QR Code</button>
+      <button class="btn-action-gray" onclick="selectSimilarPieces()">Iguais</button>
+    </div>
+  </div>
+
+  <div id="qr-modal" onclick="if(event.target===this)this.style.display='none'">
+    <div class="qr-window">
+      <h3 style="font-size:16px;color:#0f172a;font-weight:700" id="qr-title">Etiqueta da Peça</h3>
+      <p style="font-size:14px;color:#0f172a;font-weight:800" id="qr-sub">-- x -- x -- mm</p>
+      <p style="font-size:11px;color:#059669;font-weight:700;display:none" id="qr-bend"></p>
+      <div id="qr-box"></div>
+      <button class="btn-tool btn-dark no-print" style="justify-content:center;" onclick="window.print()">Imprimir Etiqueta</button>
+    </div>
+  </div>
+
+  <script>
+    let scene, camera, renderer, controls;
+    let modelRoot = null;
+    let pieces = [];
+    let selectedMesh = null;
+    let highlightedMeshes = new Set();
+    let origMaterials = new Map();
+    let currentModelUrl = "";
+    let globalScaleFactor = 1;
+    let qrInstance = null;
+    let activePointerId = null;
+    let pointerDownPos = { x: 0, y: 0 };
+
+    const highlightMat = new THREE.MeshStandardMaterial({
+      color: 0x00e676,
+      emissive: 0x009e4f,
+      emissiveIntensity: 0.55,
+      roughness: 0.25,
+      metalness: 0.1,
+      side: THREE.DoubleSide
+    });
+
+    function init() {
+      const container = document.getElementById('canvas-container');
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0xf1f5f9);
+
+      camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 500000);
+      camera.position.set(22, 16, 24);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.outputEncoding = THREE.sRGBEncoding;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
+      container.appendChild(renderer.domElement);
+
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const envScene = new THREE.RoomEnvironment();
+      scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+      pmrem.dispose();
+
+      controls = new THREE.OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+
+      scene.add(new THREE.AmbientLight(0xffffff, 0.95));
+      const dirLight1 = new THREE.DirectionalLight(0xffffff, 1.2);
+      dirLight1.position.set(20, 40, 20);
+      scene.add(dirLight1);
+
+      const dirLight2 = new THREE.DirectionalLight(0xffffff, 0.6);
+      dirLight2.position.set(-20, -10, -20);
+      scene.add(dirLight2);
+
+      window.addEventListener('resize', onWindowResize);
+      renderer.domElement.addEventListener('pointerdown', onPointerDown);
+      renderer.domElement.addEventListener('pointerup', onPointerUp);
+
+      checkUrlParams();
+      animate();
+    }
+
+    function safeDecode(str) {
+      if (!str) return "";
+      try { return decodeURIComponent(str); } catch (e) { return str; }
+    }
+
+    function sanitizeModelUrl(url) {
+      if (!url) return null;
+      try {
+        const parsed = new URL(url, window.location.href);
+        if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && /\.(glb|gltf)$/i.test(parsed.pathname)) {
+          return parsed.href;
+        }
+      } catch (e) {
+        return null;
+      }
+      return null;
+    }
+
+    function checkUrlParams() {
+      const p = new URLSearchParams(window.location.search);
+      const m = p.get('model');
+      const part = p.get('part');
+
+      if (m) {
+        const sanitized = sanitizeModelUrl(m);
+        if (sanitized) {
+          currentModelUrl = sanitized;
+          const fileName = decodeURIComponent(new URL(sanitized).pathname.split('/').pop());
+          document.getElementById('model-label').textContent = fileName;
+          loadModelFromUrl(currentModelUrl, safeDecode(part));
+          return;
+        }
+      }
+
+      document.getElementById('model-label').textContent = "Nenhum modelo";
+      document.getElementById('loading-overlay').style.display = 'none';
+    }
+
+    function showErrorState(msg) {
+      const overlay = document.getElementById('loading-overlay');
+      document.getElementById('loading-spinner').style.display = 'none';
+      document.getElementById('loading-txt').textContent = msg;
+      setTimeout(() => { overlay.style.display = 'none'; }, 2400);
+    }
+
+    function loadModelFromUrl(url, targetPartName) {
+      const overlay = document.getElementById('loading-overlay');
+      document.getElementById('loading-spinner').style.display = 'block';
+      document.getElementById('loading-txt').textContent = 'A carregar modelo...';
+      overlay.style.display = 'flex';
+
+      new THREE.GLTFLoader().load(url, (gltf) => {
+        setupLoadedModel(gltf.scene);
+        if (targetPartName) selectPieceByName(targetPartName);
+        overlay.style.display = 'none';
+      }, undefined, () => {
+        document.getElementById('model-label').textContent = "Falha ao carregar";
+        showErrorState('Não foi possível abrir o modelo do link.');
+      });
+    }
+
+    function loadLocalFile(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const overlay = document.getElementById('loading-overlay');
+      document.getElementById('loading-spinner').style.display = 'block';
+      document.getElementById('loading-txt').textContent = 'A processar geometria...';
+      overlay.style.display = 'flex';
+
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        new THREE.GLTFLoader().parse(ev.target.result, '', (gltf) => {
+          currentModelUrl = file.name;
+          document.getElementById('model-label').textContent = file.name;
+          setupLoadedModel(gltf.scene);
+          overlay.style.display = 'none';
+          e.target.value = '';
+        }, () => {
+          showErrorState('Erro ao ler arquivo GLB.');
+          e.target.value = '';
+        });
+      };
+      reader.readAsArrayBuffer(file);
+    }
+
+    function disposeMaterial(mat) {
+      if (!mat || mat === highlightMat) return;
+      Object.keys(mat).forEach(key => {
+        if (mat[key] && mat[key].isTexture) mat[key].dispose();
+      });
+      mat.dispose();
+    }
+
+    function disposeHierarchy(obj) {
+      obj.traverse((child) => {
+        if (child.isMesh || child.isLineSegments) {
+          if (child.geometry) child.geometry.dispose();
+          if (child.material) {
+            if (Array.isArray(child.material)) child.material.forEach(disposeMaterial);
+            else disposeMaterial(child.material);
+          }
+        }
+      });
+    }
+
+    function resolvePieceName(mesh, index) {
+      let curr = mesh;
+      while (curr && curr !== modelRoot) {
+        if (curr.name && !/^(mesh|node|object|primitive|group|scene)[_\-\s]*\d*$/i.test(curr.name)) {
+          return curr.name;
+        }
+        curr = curr.parent;
+      }
+      return mesh.name || `Peça_${index}`;
+    }
+
+    function measureCoplanarPoints(pts, normal, refTri) {
+      const edges = [
+        new THREE.Vector3().subVectors(refTri[1], refTri[0]).normalize(),
+        new THREE.Vector3().subVectors(refTri[2], refTri[1]).normalize(),
+        new THREE.Vector3().subVectors(refTri[0], refTri[2]).normalize()
+      ];
+
+      let bestArea = Infinity;
+      let bestL = 0, bestW = 0;
+
+      for (let e = 0; e < 3; e++) {
+        const axisX = edges[e];
+        if (axisX.lengthSq() < 0.5) continue;
+        const axisY = new THREE.Vector3().crossVectors(normal, axisX).normalize();
+
+        let minX = Infinity, maxX = -Infinity;
+        let minY = Infinity, maxY = -Infinity;
+
+        for (let i = 0; i < pts.length; i++) {
+          const px = pts[i].dot(axisX);
+          const py = pts[i].dot(axisY);
+          if (px < minX) minX = px; if (px > maxX) maxX = px;
+          if (py < minY) minY = py; if (py > maxY) maxY = py;
+        }
+
+        const dX = (maxX - minX) * globalScaleFactor;
+        const dY = (maxY - minY) * globalScaleFactor;
+        const area = dX * dY;
+
+        if (area < bestArea && dX > 0 && dY > 0) {
+          bestArea = area;
+          bestL = Math.max(dX, dY);
+          bestW = Math.min(dX, dY);
+        }
+      }
+      return { l: bestL, w: bestW, area: bestArea };
+    }
+
+    function unfoldBentShell(worldPts) {
+      const count = worldPts.length;
+      const subPlanes = [];
+      const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
+      const ab = new THREE.Vector3(), ac = new THREE.Vector3(), cross = new THREE.Vector3();
+
+      for (let i = 0; i <= count - 3; i += 3) {
+        vA.copy(worldPts[i]);
+        vB.copy(worldPts[i + 1]);
+        vC.copy(worldPts[i + 2]);
+
+        ab.subVectors(vB, vA);
+        ac.subVectors(vC, vA);
+        cross.crossVectors(ab, ac);
+        const area = cross.length() * 0.5 * (globalScaleFactor * globalScaleFactor);
+        if (area < 1) continue;
+
+        const norm = cross.clone().normalize();
+        const planeConst = norm.dot(vA) * globalScaleFactor;
+
+        let sp = subPlanes.find(p => {
+          const dot = p.normal.dot(norm);
+          if (Math.abs(dot) < 0.98) return false;
+          const sign = dot > 0 ? 1 : -1;
+          return Math.abs(p.const - sign * planeConst) < 15;
+        });
+
+        if (!sp) {
+          sp = { normal: norm, const: planeConst, area: 0, pts: [] };
+          subPlanes.push(sp);
+        }
+        sp.area += area;
+        sp.pts.push(vA.clone(), vB.clone(), vC.clone());
+      }
+
+      const totalRawArea = subPlanes.reduce((acc, p) => acc + p.area, 0);
+      const validFaces = subPlanes
+        .filter(p => p.area > totalRawArea * 0.05)
+        .sort((a, b) => b.area - a.area);
+
+      const uniqueDirFaces = [];
+      for (const f of validFaces) {
+        const dup = uniqueDirFaces.find(u => Math.abs(u.normal.dot(f.normal)) > 0.98);
+        if (!dup) {
+          uniqueDirFaces.push(f);
+        }
+      }
+
+      if (uniqueDirFaces.length >= 2) {
+        const f1 = uniqueDirFaces[0];
+        const f2 = uniqueDirFaces[1];
+        const foldAxis = new THREE.Vector3().crossVectors(f1.normal, f2.normal).normalize();
+
+        if (foldAxis.lengthSq() > 0.01) {
+          let sharedHeightSum = 0;
+          const flaps = [];
+
+          for (const face of uniqueDirFaces) {
+            const flapAxis = new THREE.Vector3().crossVectors(face.normal, foldAxis).normalize();
+            let minH = Infinity, maxH = -Infinity;
+            let minW = Infinity, maxW = -Infinity;
+
+            for (let i = 0; i < face.pts.length; i++) {
+              const pt = face.pts[i];
+              const hProj = pt.dot(foldAxis);
+              const wProj = pt.dot(flapAxis);
+              if (hProj < minH) minH = hProj; if (hProj > maxH) maxH = hProj;
+              if (wProj < minW) minW = wProj; if (wProj > maxW) maxW = wProj;
+            }
+
+            const faceHeight = (maxH - minH) * globalScaleFactor;
+            const flapWidth = (maxW - minW) * globalScaleFactor;
+
+            sharedHeightSum += faceHeight;
+            flaps.push(flapWidth);
+          }
+
+          const avgHeight = sharedHeightSum / uniqueDirFaces.length;
+          const totalUnfolded = flaps.reduce((a, b) => a + b, 0);
+          const dMax = Math.max(totalUnfolded, avgHeight);
+          const dMin = Math.min(totalUnfolded, avgHeight);
+          const flapStr = flaps.map(f => Math.round(f)).join(' + ');
+
+          return {
+            isBent: true,
+            dimsText: `${Math.round(dMax)} x ${Math.round(dMin)} x 3.0 mm`,
+            bendInfo: `Planificada (Abas: ${flapStr} mm)`
+          };
+        }
+      }
+
+      return null;
+    }
+
+    function analyzeIsolatedPieceGeometry(mesh) {
+      let geom = mesh.geometry;
+      if (!geom || !geom.attributes || !geom.attributes.position) {
+        return { dimsText: "-- x -- x -- mm", bendInfo: "", centerWorld: new THREE.Vector3(), maxDimWorld: 1 };
+      }
+
+      if (geom.index) {
+        const oldGeom = geom;
+        geom = geom.toNonIndexed();
+        mesh.geometry = geom;
+        oldGeom.dispose();
+      }
+
+      const pos = geom.attributes.position;
+      const count = pos.count;
+      if (count === 0) {
+        return { dimsText: "-- x -- x -- mm", bendInfo: "", centerWorld: new THREE.Vector3(), maxDimWorld: 1 };
+      }
+
+      const worldPts = [];
+      const minW = new THREE.Vector3(Infinity, Infinity, Infinity);
+      const maxW = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+
+      for (let i = 0; i < count; i++) {
+        const v = new THREE.Vector3(pos.getX(i), pos.getY(i), pos.getZ(i)).applyMatrix4(mesh.matrixWorld);
+        worldPts.push(v);
+        minW.min(v);
+        maxW.max(v);
+      }
+
+      const centerWorld = new THREE.Vector3().addVectors(minW, maxW).multiplyScalar(0.5);
+      const sizeW = new THREE.Vector3().subVectors(maxW, minW);
+      const maxDimWorld = Math.max(sizeW.x, sizeW.y, sizeW.z, 0.01);
+
+      let bestNormal = new THREE.Vector3(0, 0, 1);
+      let bestTri = [worldPts[0], worldPts[1] || worldPts[0], worldPts[2] || worldPts[0]];
+      let maxTriArea = -1;
+
+      const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
+      const ab = new THREE.Vector3(), ac = new THREE.Vector3(), cross = new THREE.Vector3();
+
+      for (let i = 0; i <= count - 3; i += 3) {
+        vA.copy(worldPts[i]);
+        vB.copy(worldPts[i + 1]);
+        vC.copy(worldPts[i + 2]);
+        ab.subVectors(vB, vA);
+        ac.subVectors(vC, vA);
+        cross.crossVectors(ab, ac);
+        const areaSq = cross.lengthSq();
+        if (areaSq > maxTriArea && areaSq > 1e-10) {
+          maxTriArea = areaSq;
+          bestNormal.copy(cross).normalize();
+          bestTri = [vA.clone(), vB.clone(), vC.clone()];
+        }
+      }
+
+      let minZ = Infinity, maxZ = -Infinity;
+      for (let i = 0; i < worldPts.length; i++) {
+        const pz = worldPts[i].dot(bestNormal);
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+      }
+
+      const thicknessWorld = (maxZ - minZ) * globalScaleFactor;
+
+      if (thicknessWorld > 10) {
+        const unfolded = unfoldBentShell(worldPts);
+        if (unfolded) {
+          return {
+            dimsText: unfolded.dimsText,
+            bendInfo: unfolded.bendInfo,
+            centerWorld,
+            maxDimWorld
+          };
+        }
+      }
+
+      const flat = measureCoplanarPoints(worldPts, bestNormal, bestTri);
+      const aabbDims = [sizeW.x * globalScaleFactor, sizeW.y * globalScaleFactor, sizeW.z * globalScaleFactor].sort((a, b) => b - a);
+
+      const areaOBB = flat.l * flat.w;
+      const areaAABB = aabbDims[0] * aabbDims[1];
+      const finalL = (areaOBB > 0 && areaOBB < areaAABB) ? flat.l : aabbDims[0];
+      const finalW = (areaOBB > 0 && areaOBB < areaAABB) ? flat.w : aabbDims[1];
+
+      const dimsText = `${Math.round(finalL)} x ${Math.round(finalW)} x 3.0 mm`;
+      return { dimsText, bendInfo: "", centerWorld, maxDimWorld };
+    }
+
+    function setupLoadedModel(root) {
+      clearSelection();
+      if (modelRoot) {
+        scene.remove(modelRoot);
+        disposeHierarchy(modelRoot);
+      }
+      modelRoot = root;
+      pieces = [];
+      highlightedMeshes.clear();
+      origMaterials.clear();
+
+      scene.add(modelRoot);
+      modelRoot.updateMatrixWorld(true);
+
+      const modelBox = new THREE.Box3().setFromObject(modelRoot);
+      const modelSize = modelBox.getSize(new THREE.Vector3());
+      const maxExtent = Math.max(modelSize.x, modelSize.y, modelSize.z);
+      globalScaleFactor = maxExtent > 100 ? 1 : 1000;
+
+      const usedNames = new Map();
+      let idxCounter = 1;
+
+      modelRoot.traverse((obj) => {
+        if (obj.isMesh) {
+          pieces.push(obj);
+          origMaterials.set(obj, Array.isArray(obj.material) ? [...obj.material] : obj.material);
+
+          let baseName = resolvePieceName(obj, idxCounter++);
+          if (usedNames.has(baseName)) {
+            const count = usedNames.get(baseName) + 1;
+            usedNames.set(baseName, count);
+            baseName = `${baseName}_${count}`;
+          } else {
+            usedNames.set(baseName, 1);
+          }
+          obj.userData.displayName = baseName;
+
+          const info = analyzeIsolatedPieceGeometry(obj);
+          obj.userData.dims = info.dimsText;
+          obj.userData.bendInfo = info.bendInfo;
+          obj.userData.centerWorld = info.centerWorld;
+          obj.userData.maxDimWorld = info.maxDimWorld;
+
+          const edges = new THREE.EdgesGeometry(obj.geometry, 28);
+          const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x1e293b, linewidth: 1 }));
+          obj.add(line);
+        }
+      });
+
+      filterPieces();
+      resetCamera();
+    }
+
+    function renderPieceList() {
+      const filter = document.getElementById('search-pieces').value.toLowerCase();
+      const container = document.getElementById('pieces-container');
+      container.innerHTML = "";
+
+      let visibleCount = 0;
+      pieces.forEach((p, idx) => {
+        if (!p.visible) return;
+        visibleCount++;
+        const name = p.userData.displayName || `Peça #${idx + 1}`;
+        if (filter && !name.toLowerCase().includes(filter)) return;
+
+        const item = document.createElement('div');
+        item.className = `piece-item ${selectedMesh === p ? 'active' : ''}`;
+
+        const label = document.createElement('span');
+        label.textContent = `${idx + 1}. ${name}`;
+        item.appendChild(label);
+
+        item.onclick = () => { selectPiece(p); focusCurrentPiece(); };
+        container.appendChild(item);
+      });
+
+      document.getElementById('btn-count-label').textContent = `Peças (${visibleCount})`;
+    }
+
+    function toggleDrawer() {
+      const d = document.getElementById('drawer-pieces');
+      d.style.display = d.style.display === 'flex' ? 'none' : 'flex';
+    }
+
+    function applyHighlightMaterial(mesh) {
+      if (Array.isArray(mesh.material)) {
+        mesh.material = mesh.material.map(() => highlightMat);
+      } else {
+        mesh.material = highlightMat;
+      }
+    }
+
+    function selectPiece(mesh) {
+      clearSelection();
+      selectedMesh = mesh;
+      highlightedMeshes.add(mesh);
+      applyHighlightMaterial(mesh);
+
+      const idx = pieces.indexOf(mesh) + 1;
+      const name = mesh.userData.displayName || `Peça #${idx}`;
+      const dims = mesh.userData.dims || "-- x -- x -- mm";
+      const bend = mesh.userData.bendInfo || "";
+
+      document.getElementById('card-badge').textContent = `#${idx}`;
+      document.getElementById('card-title').textContent = name;
+      document.getElementById('card-dims').textContent = dims;
+
+      const bendEl = document.getElementById('card-bend-info');
+      if (bend) {
+        bendEl.textContent = bend;
+        bendEl.style.display = 'block';
+      } else {
+        bendEl.style.display = 'none';
+      }
+
+      document.getElementById('info-card').style.display = 'flex';
+      renderPieceList();
+    }
+
+    function selectPieceByName(name) {
+      const target = name.toLowerCase().trim();
+      const p = pieces.find(m => (m.userData.displayName || "").toLowerCase() === target) ||
+                pieces.find(m => (m.name || "").toLowerCase() === target) ||
+                pieces.find(m => (m.userData.displayName || "").toLowerCase().includes(target));
+      if (p) {
+        p.visible = true;
+        selectPiece(p);
+        focusCurrentPiece();
+      }
+    }
+
+    function clearSelection() {
+      highlightedMeshes.forEach((mesh) => {
+        if (origMaterials.has(mesh)) {
+          const orig = origMaterials.get(mesh);
+          mesh.material = Array.isArray(orig) ? [...orig] : orig;
+        }
+      });
+      highlightedMeshes.clear();
+      selectedMesh = null;
+
+      document.getElementById('info-card').style.display = 'none';
+      renderPieceList();
+    }
+
+    function selectSimilarPieces() {
+      if (!selectedMesh) return;
+      const targetDims = selectedMesh.userData.dims;
+      pieces.forEach((p) => {
+        if (p.visible && p.userData.dims === targetDims) {
+          applyHighlightMaterial(p);
+          highlightedMeshes.add(p);
+        }
+      });
+    }
+
+    function filterPieces() {
+      const type = document.getElementById('filter-type').value;
+      pieces.forEach(p => {
+        const n = (p.userData.displayName || "").toLowerCase();
+        if (type === 'all') {
+          p.visible = true;
+        } else if (type === 'testeira') {
+          p.visible = n.includes('testeira');
+        } else if (type === 'forro') {
+          p.visible = n.includes('forro');
+        }
+      });
+      if (selectedMesh && !selectedMesh.visible) {
+        clearSelection();
+      } else {
+        renderPieceList();
+      }
+    }
+
+    function onPointerDown(e) {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      activePointerId = e.pointerId;
+      pointerDownPos.x = e.clientX;
+      pointerDownPos.y = e.clientY;
+    }
+
+    function onPointerUp(e) {
+      if (e.pointerId !== activePointerId) return;
+      activePointerId = null;
+
+      const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+      if (dist > 6) return;
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      const mouse = new THREE.Vector2(
+        ((e.clientX - rect.left) / rect.width) * 2 - 1,
+        -((e.clientY - rect.top) / rect.height) * 2 + 1
+      );
+      const ray = new THREE.Raycaster();
+      ray.setFromCamera(mouse, camera);
+      const visiblePieces = pieces.filter(p => p.visible);
+      const hits = ray.intersectObjects(visiblePieces, false);
+      if (hits.length > 0) {
+        selectPiece(hits[0].object);
+      }
+    }
+
+    function focusCurrentPiece() {
+      if (!selectedMesh || !selectedMesh.userData.centerWorld) return;
+      const center = selectedMesh.userData.centerWorld;
+      const maxDim = Math.max(selectedMesh.userData.maxDimWorld || 1, 0.2);
+
+      const offset = new THREE.Vector3(1, 0.7, 1).normalize().multiplyScalar(maxDim * 2.5);
+      camera.position.copy(center).add(offset);
+      controls.target.copy(center);
+      controls.update();
+    }
+
+    function resetCamera() {
+      if (!modelRoot) return;
+      const box = new THREE.Box3().setFromObject(modelRoot);
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 1);
+
+      camera.near = Math.max(0.01, maxDim / 10000);
+      camera.far = Math.max(5000, maxDim * 100);
+      camera.updateProjectionMatrix();
+
+      camera.position.set(center.x + maxDim * 1.3, center.y + maxDim * 0.9, center.z + maxDim * 1.3);
+      controls.target.copy(center);
+      controls.update();
+    }
+
+    function zoomIn() {
+      const offset = camera.position.clone().sub(controls.target).multiplyScalar(0.82);
+      camera.position.copy(controls.target).add(offset);
+      controls.update();
+    }
+
+    function zoomOut() {
+      const offset = camera.position.clone().sub(controls.target).multiplyScalar(1.22);
+      camera.position.copy(controls.target).add(offset);
+      controls.update();
+    }
+
+    function openQrModal() {
+      if (!selectedMesh) return;
+      const modal = document.getElementById('qr-modal');
+      const box = document.getElementById('qr-box');
+
+      const partName = selectedMesh.userData.displayName || selectedMesh.name;
+      const baseUrl = window.location.origin + window.location.pathname;
+      const modelParam = currentModelUrl.startsWith(baseUrl)
+        ? currentModelUrl.slice(baseUrl.length)
+        : currentModelUrl;
+      const directUrl = `${baseUrl}?model=${encodeURIComponent(modelParam)}&part=${encodeURIComponent(partName)}`;
+
+      if (!qrInstance) {
+        box.innerHTML = "";
+        qrInstance = new QRCode(box, {
+          text: directUrl,
+          width: 180,
+          height: 180
+        });
+      } else {
+        qrInstance.clear();
+        qrInstance.makeCode(directUrl);
+      }
+
+      document.getElementById('qr-title').textContent = partName;
+      document.getElementById('qr-sub').textContent = selectedMesh.userData.dims || "-- x -- x -- mm";
+
+      const qrBend = document.getElementById('qr-bend');
+      if (selectedMesh.userData.bendInfo) {
+        qrBend.textContent = selectedMesh.userData.bendInfo;
+        qrBend.style.display = 'block';
+      } else {
+        qrBend.style.display = 'none';
+      }
+
+      modal.style.display = 'flex';
+    }
+
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+
+    init();
+  </script>
+</body>
+</html>
